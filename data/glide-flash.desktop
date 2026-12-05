@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Glide Flash
+Name[uk]=Запис носіїв
+GenericName=OS Image & USB Writer
+GenericName[uk]=Запис образів ОС на USB
+Comment=Write Linux ISOs, raw disk images, and Windows 10/11 UEFI bootable USB drives
+Comment[uk]=Записуйте образи Linux, raw-образи дисків і завантажувальні флешки Windows 10/11 (UEFI)
+Exec=glide-flash %f
+Icon=drive-removable-media-usb
+Terminal=false
+Categories=System;Utility;
+MimeType=application/x-cd-image;application/x-raw-disk-image;
+Keywords=usb;iso;flash;burn;bootable;windows;linux;rufus;etcher;флешка;образ;запис;завантажувальний;
+StartupNotify=true
+StartupWMClass=glide-flash
