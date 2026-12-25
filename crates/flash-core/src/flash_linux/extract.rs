@@ -109,7 +109,7 @@ pub(super) fn extract_full_iso(
         }
     };
 
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed starting archive extraction: {e}"))?;
@@ -206,7 +206,7 @@ fn run_cancellable_command(
     cancel: &AtomicBool,
     label: &str,
 ) -> Result<(), String> {
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed starting process while {label}: {e}"))?;

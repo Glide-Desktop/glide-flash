@@ -2,11 +2,12 @@ mod extract;
 mod windows_uefi;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 pub(crate) use self::windows_uefi::flash_windows_uefi_linux;
 use crate::drives::is_same_or_partition_of;
@@ -57,6 +58,7 @@ pub(crate) fn execute_via_pkexec(
         .arg(&exe)
         .arg("--flash-worker")
         .arg(&job_json)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -66,32 +68,11 @@ pub(crate) fn execute_via_pkexec(
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture worker stdout".to_string())?;
-    let reader = BufReader::new(stdout);
     let mut last_event: Option<FlashEvent> = None;
-
-    for line_res in reader.lines() {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let ev = FlashEvent::failed(
-                "Flash operation cancelled by user",
-                "Операцію запису скасовано користувачем",
-            );
-            on_event(ev.clone());
-            return Err(ev.message_en);
-        }
-        let Ok(line) = line_res else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(event) = serde_json::from_str::<FlashEvent>(trimmed) {
-            on_event(event.clone());
-            last_event = Some(event);
-        }
-    }
+    follow_worker(&mut child, stdout, cancel, |event| {
+        on_event(event.clone());
+        last_event = Some(event);
+    });
 
     let output = child
         .wait_with_output()
@@ -122,6 +103,15 @@ pub(crate) fn execute_via_pkexec(
         return Err(ev.message_en);
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        let ev = FlashEvent::failed(
+            "Flash operation cancelled by user",
+            "Операцію запису скасовано користувачем",
+        );
+        on_event(ev.clone());
+        return Err(ev.message_en);
+    }
+
     let code = output.status.code().unwrap_or(-1);
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let msg = if code == 126 || code == 127 {
@@ -136,6 +126,37 @@ pub(crate) fn execute_via_pkexec(
         format!("Помилка привілейованого запису: {msg}"),
     ));
     Err(msg)
+}
+
+/// Forward the worker's events until it closes its output, asking it to stop once `cancel` is set.
+///
+/// Its output is read to the end even then: the worker may still be busy, and a full pipe would block it.
+fn follow_worker(
+    child: &mut Child,
+    stdout: impl Read,
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(FlashEvent),
+) {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(child.stdin.take());
+                    // Works only while pkexec still asks for the password; a running worker is root's.
+                    let _ = child.kill();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(event) = serde_json::from_str::<FlashEvent>(line.trim()) {
+                on_event(event);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+    });
 }
 
 pub(crate) fn unmount_drive_linux(drive: &DriveInfo) -> Result<(), String> {
@@ -218,3 +239,21 @@ fn command_available(cmd: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_ends_a_worker_that_waits_on_its_stdin() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("cat runs");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        follow_worker(&mut child, stdout, &AtomicBool::new(true), |_| {});
+        assert!(child.stdin.is_none());
+        child.wait().expect("the worker ended");
+    }
+}

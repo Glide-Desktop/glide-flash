@@ -159,6 +159,13 @@ pub(super) fn validate_linux_block_device(
     Ok(drive)
 }
 
+/// The block device behind the filesystem `path` is on, without a btrfs subvolume suffix.
+pub(super) fn file_source(path: &Path) -> Option<String> {
+    let out = Command::new("findmnt").args(["-n", "-v", "-o", "SOURCE", "-T"]).arg(path).output().ok()?;
+    let source = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    (out.status.success() && !source.is_empty()).then_some(source)
+}
+
 fn is_excluded_block_name(name: &str, dev_type: &str) -> bool {
     if dev_type == "rom" || (!dev_type.is_empty() && dev_type != "disk") {
         return true;

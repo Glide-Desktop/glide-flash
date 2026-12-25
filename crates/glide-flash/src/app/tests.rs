@@ -126,6 +126,7 @@ fn flash_progress_cancellation_and_completion_transitions() {
     let job = FlashJob {
         image_path: PathBuf::from("/tmp/arch.iso"),
         target_drive: PathBuf::from("/dev/sdb"),
+        target_identity: None,
         mode: FlashMode::LinuxRaw,
         verify: true,
         custom_label: None,
@@ -199,6 +200,7 @@ fn flash_failure_reports_localized_cancel_or_error() {
     let job = FlashJob {
         image_path: PathBuf::from("/tmp/arch.iso"),
         target_drive: PathBuf::from("/dev/sdb"),
+        target_identity: None,
         mode: FlashMode::LinuxRaw,
         verify: false,
         custom_label: None,

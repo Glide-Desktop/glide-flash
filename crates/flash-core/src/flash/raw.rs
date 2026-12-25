@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use super::{SECTOR_ALIGN_BYTES, align_up, check_cancelled, compute_fraction, compute_speed};
+use crate::inspect::hex;
 use crate::types::{DriveInfo, FlashEvent, FlashJob, FlashPhase, ImageInfo, format_bytes};
 
 /// Streaming read/write chunk size (4 MiB).
@@ -179,7 +180,7 @@ fn stream_image_to_target(
         .map_err(|e| format!("Failed syncing target: {e}"))?;
     drop_target_page_cache(&target, is_block_device);
 
-    Ok((written, format!("{:x}", hasher.finalize())))
+    Ok((written, hex(hasher.finalize())))
 }
 
 fn verify_raw_target(
@@ -258,7 +259,7 @@ fn verify_raw_target(
         }
     }
 
-    let actual_sha = format!("{:x}", hasher.finalize());
+    let actual_sha = hex(hasher.finalize());
     if actual_sha != expected_sha {
         return Err(format!(
             "SHA-256 verification mismatch! Expected {expected_sha}, got {actual_sha}"
@@ -273,6 +274,11 @@ fn open_raw_target(path: &Path, is_block_device: bool) -> Result<File, String> {
     opts.read(true).write(true);
     if !is_block_device {
         opts.create(true).truncate(true);
+    }
+    // Refuses a disk the kernel still uses, such as a second btrfs or RAID member that shows no mountpoint.
+    #[cfg(target_os = "linux")]
+    if is_block_device {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_EXCL);
     }
     opts.open(path)
         .map_err(|e| format!("Failed to open target '{}' for writing: {e}", path.display()))

@@ -1,12 +1,13 @@
 mod raw;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use self::raw::execute_linux_raw;
-use crate::drives::validate_target_safety;
+use crate::drives::validate_job_target;
 use crate::inspect::inspect_image;
 use crate::types::{
     DetectedImageKind, DriveInfo, FlashEvent, FlashJob, FlashMode, FlashPhase, ImageInfo,
@@ -41,7 +42,7 @@ pub fn execute_flash(
         ));
     })?;
 
-    let drive_opt = validate_target_safety(&job.target_drive, image.size_bytes).inspect_err(|err| {
+    let drive_opt = validate_job_target(job, image.size_bytes).inspect_err(|err| {
         on_event(FlashEvent::failed(
             err.clone(),
             format!("Помилка перевірки безпеки носія: {err}"),
@@ -64,6 +65,15 @@ pub fn execute_flash(
 /// as a single JSON line on stdout, and returns `0` on success or `1` on error.
 #[must_use]
 pub fn run_worker_cli(job_json: &str) -> i32 {
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::spawn({
+        let cancel = Arc::clone(&cancel);
+        move || cancel_on_eof(std::io::stdin().lock(), &cancel)
+    });
+    run_worker(job_json, &cancel)
+}
+
+pub(crate) fn run_worker(job_json: &str, cancel: &AtomicBool) -> i32 {
     let job: FlashJob = match serde_json::from_str(job_json) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -86,7 +96,7 @@ pub fn run_worker_cli(job_json: &str) -> i32 {
         }
     };
 
-    let drive_opt = match validate_target_safety(&job.target_drive, image.size_bytes) {
+    let drive_opt = match validate_job_target(&job, image.size_bytes) {
         Ok(d) => d,
         Err(err) => {
             emit_json_stdout(&FlashEvent::failed(
@@ -98,7 +108,6 @@ pub fn run_worker_cli(job_json: &str) -> i32 {
     };
 
     let effective_mode = image.effective_mode(job.mode);
-    let cancel = AtomicBool::new(false);
     let mut emitted_failed = false;
 
     let res = execute_flash_direct(
@@ -106,7 +115,7 @@ pub fn run_worker_cli(job_json: &str) -> i32 {
         &image,
         drive_opt.as_ref(),
         effective_mode,
-        &cancel,
+        cancel,
         |ev| {
             if ev.phase == FlashPhase::Failed {
                 emitted_failed = true;
@@ -127,6 +136,13 @@ pub fn run_worker_cli(job_json: &str) -> i32 {
             1
         }
     }
+}
+
+/// The app cannot signal a root worker, so it holds the worker's stdin open and closes it to cancel.
+/// The pipe also closes when the app dies, which must stop the write too.
+fn cancel_on_eof(mut input: impl Read, cancel: &AtomicBool) {
+    let _ = std::io::copy(&mut input, &mut std::io::sink());
+    cancel.store(true, Ordering::Relaxed);
 }
 
 fn emit_json_stdout(event: &FlashEvent) {
@@ -268,5 +284,17 @@ pub(crate) fn sanitize_volume_label(raw: Option<&str>, max_len: usize, uppercase
         base.to_ascii_uppercase()
     } else {
         base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_stdin_cancels_the_worker() {
+        let cancel = AtomicBool::new(false);
+        cancel_on_eof(std::io::empty(), &cancel);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }

@@ -1,10 +1,11 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::extract::{Extractor, extract_full_iso, extract_windows_boot_files, find_extractor};
 use super::{command_available, reread_partitions_linux, unmount_drive_linux};
@@ -28,7 +29,7 @@ impl MountGuard {
     }
 
     fn mount(&mut self, device: &Path, dir: PathBuf) -> Result<(), String> {
-        fs::create_dir_all(&dir)
+        fs::create_dir(&dir)
             .map_err(|e| format!("Failed creating mount directory '{}': {e}", dir.display()))?;
         self.dirs.push(dir.clone());
 
@@ -271,13 +272,17 @@ fn mount_and_extract_windows_usb(
     cancel: &AtomicBool,
     on_event: &mut impl FnMut(FlashEvent),
 ) -> Result<(), String> {
-    let pid = std::process::id();
-    let stamp = Instant::now().elapsed().as_nanos();
-    let base_tmp = std::env::temp_dir().join(format!("glide-flash-{pid}-{stamp}"));
+    // Under /run only root can create entries, so nobody can plant a symlink here first.
+    let base_tmp = PathBuf::from(format!("/run/glide-flash-{}", std::process::id()));
     let boot_mnt = base_tmp.join("boot");
     let data_mnt = base_tmp.join("data");
 
     let mut guard = MountGuard::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&base_tmp)
+        .map_err(|e| format!("Failed creating mount directory '{}': {e}", base_tmp.display()))?;
+    guard.dirs.push(base_tmp);
     guard.mount(part1, boot_mnt.clone())?;
     if let Some(p2) = part2 {
         guard.mount(p2, data_mnt.clone())?;
@@ -334,9 +339,7 @@ fn mount_and_extract_windows_usb(
     ));
 
     let _ = Command::new("sync").output();
-    guard.unmount_all()?;
-    let _ = fs::remove_dir(&base_tmp);
-    Ok(())
+    guard.unmount_all()
 }
 
 fn hash_source_for_windows_uefi(

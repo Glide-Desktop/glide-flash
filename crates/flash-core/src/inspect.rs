@@ -103,6 +103,14 @@ pub fn inspect_image(path: &Path) -> Result<ImageInfo, String> {
     })
 }
 
+pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write;
+    digest.as_ref().iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
 /// Compute the lowercase hex `SHA-256` digest of a file with progress callbacks and cancellation.
 pub fn compute_sha256(
     path: &Path,
@@ -138,7 +146,7 @@ pub fn compute_sha256(
         on_progress(0, total);
     }
 
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex(hasher.finalize()))
 }
 
 /// List archive entries via `7z l -slt` or `bsdtar -tvf` when available.

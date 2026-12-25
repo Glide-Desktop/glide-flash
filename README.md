@@ -32,7 +32,7 @@ cargo build --release -p glide-flash
 ## Runtime Dependencies (Linux)
 
 - **Core**: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `blockdev`), `udisks2`, `polkit` (`pkexec`)
-- **Windows 10/11 UEFI USB**: `dosfstools` (`mkfs.vfat`), `ntfs-3g` (`mkfs.ntfs`), `p7zip` (`7z`) or `libarchive` (`bsdtar`)
+- **Windows 10/11 UEFI USB**: `dosfstools` (`mkfs.vfat`), `ntfs-3g` (`mkfs.ntfs`), `7zip` (`7z`) or `libarchive` (`bsdtar`)
 
 ## License
 

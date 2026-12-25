@@ -5,7 +5,7 @@ mod windows;
 
 use std::path::Path;
 
-use crate::types::DriveInfo;
+use crate::types::{DriveInfo, FlashJob};
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::types::DrivePartition;
@@ -102,6 +102,34 @@ pub(crate) fn is_system_mountpoint(mp: &str) -> bool {
     false
 }
 
+/// [`validate_target_safety`] plus the checks that need the whole job: the drive must still be the one the
+/// user confirmed, and it must not hold the image itself.
+pub(crate) fn validate_job_target(job: &FlashJob, image_size: u64) -> Result<Option<DriveInfo>, String> {
+    let drive = validate_target_safety(&job.target_drive, image_size)?;
+    if let Some(drive) = &drive {
+        if job.target_identity.as_ref() != Some(&drive.identity()) {
+            return Err(format!(
+                "'{}' is no longer the drive you chose; refresh the list and select it again",
+                drive.path.display()
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if linux::file_source(&job.image_path).is_some_and(|source| holds_device(drive, &source)) {
+            return Err(format!(
+                "The image is stored on '{}', which would be erased; copy it to another disk first",
+                drive.path.display()
+            ));
+        }
+    }
+    Ok(drive)
+}
+
+#[cfg(target_os = "linux")]
+fn holds_device(drive: &DriveInfo, source: &str) -> bool {
+    is_same_or_partition_of(source, &drive.path.to_string_lossy())
+        || drive.partitions.iter().any(|part| part.path == Path::new(source))
+}
+
 /// Validate that `target` is safe to write to and never points to a system disk or forbidden path.
 pub(crate) fn validate_target_safety(target: &Path, image_size: u64) -> Result<Option<DriveInfo>, String> {
     let raw = target.to_string_lossy();
@@ -173,4 +201,38 @@ pub(crate) fn validate_target_safety(target: &Path, image_size: u64) -> Result<O
 
     let _ = image_size;
     Ok(None)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_on_the_target_drive_is_recognised() {
+        let mut drive = DriveInfo {
+            id: "sdb".into(),
+            path: "/dev/sdb".into(),
+            model: "Stick".into(),
+            vendor: String::new(),
+            serial: None,
+            size_bytes: 1,
+            transport: "usb".into(),
+            removable: true,
+            read_only: false,
+            is_system: false,
+            partitions: Vec::new(),
+        };
+        assert!(holds_device(&drive, "/dev/sdb1"));
+        assert!(!holds_device(&drive, "/dev/sda1"));
+        assert!(!holds_device(&drive, "/dev/mapper/luks-stick"));
+        drive.partitions.push(DrivePartition {
+            name: "luks-stick".into(),
+            path: "/dev/mapper/luks-stick".into(),
+            size_bytes: 1,
+            fstype: None,
+            label: None,
+            mountpoint: None,
+        });
+        assert!(holds_device(&drive, "/dev/mapper/luks-stick"));
+    }
 }

@@ -8,7 +8,7 @@ license=(GPL-3.0-or-later)
 depends=(
     glibc gcc-libs libglvnd vulkan-icd-loader wayland libxkbcommon hicolor-icon-theme
     glide-configd dbus xdg-utils util-linux udisks2 polkit
-    dosfstools ntfs-3g p7zip libarchive
+    dosfstools ntfs-3g 7zip libarchive
 )
 optdepends=(
     'xdg-desktop-portal-glide: native file chooser dialogs'

@@ -56,6 +56,7 @@ impl App {
         Some(FlashJob {
             image_path: image.path.clone(),
             target_drive: drive.path.clone(),
+            target_identity: Some(drive.identity()),
             mode: self.mode,
             verify: self.verify,
             custom_label,

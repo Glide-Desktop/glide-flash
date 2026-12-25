@@ -14,7 +14,7 @@ pub use drives::list_drives;
 pub use flash::{execute_flash, run_worker_cli};
 pub use inspect::{compute_sha256, inspect_image};
 pub use types::{
-    DetectedImageKind, DriveInfo, DrivePartition, FlashEvent, FlashJob, FlashMode, FlashPhase,
+    DetectedImageKind, DriveIdentity, DriveInfo, DrivePartition, FlashEvent, FlashJob, FlashMode, FlashPhase,
     ImageInfo, format_bytes,
 };
 
@@ -29,6 +29,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use crate::flash::run_worker;
 
     fn create_synthetic_iso(
         path: &Path,
@@ -135,7 +136,7 @@ mod tests {
         let payload = vec![0x5Au8; 64 * 1024];
         fs::write(&file_path, &payload).expect("write sample");
 
-        let expected = format!("{:x}", Sha256::digest(&payload));
+        let expected = crate::inspect::hex(Sha256::digest(&payload));
         let cancel = AtomicBool::new(false);
         let mut last_progress = (0u64, 0u64);
         let digest = compute_sha256(&file_path, &cancel, |done, total| {
@@ -168,10 +169,11 @@ mod tests {
         // Pre-create destination file with garbage to verify overwrite.
         fs::write(&dst_path, vec![0xFFu8; payload.len() + 4096]).expect("write target file");
 
-        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let expected_sha = crate::inspect::hex(Sha256::digest(&payload));
         let job = FlashJob {
             image_path: src_path,
             target_drive: dst_path.clone(),
+            target_identity: None,
             mode: FlashMode::LinuxRaw,
             verify: true,
             custom_label: None,
@@ -197,7 +199,7 @@ mod tests {
 
         let written = fs::read(&dst_path).expect("read written target");
         assert_eq!(&written[..payload.len()], &payload[..]);
-        let written_sha = format!("{:x}", Sha256::digest(&written[..payload.len()]));
+        let written_sha = crate::inspect::hex(Sha256::digest(&written[..payload.len()]));
         assert_eq!(written_sha, expected_sha);
     }
 
@@ -215,6 +217,7 @@ mod tests {
         let job = FlashJob {
             image_path: src_path,
             target_drive: dst_path,
+            target_identity: None,
             mode: FlashMode::LinuxRaw,
             verify: true,
             custom_label: None,
@@ -243,6 +246,7 @@ mod tests {
             let job = FlashJob {
                 image_path: src_path.clone(),
                 target_drive: bad_target.into(),
+                target_identity: None,
                 mode: FlashMode::LinuxRaw,
                 verify: false,
                 custom_label: None,
@@ -367,10 +371,11 @@ mod tests {
         let payload: Vec<u8> = (0..5003u32).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
         fs::write(&src_path, &payload).expect("write unaligned source");
 
-        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+        let expected_sha = crate::inspect::hex(Sha256::digest(&payload));
         let job = FlashJob {
             image_path: src_path,
             target_drive: dst_path.clone(),
+            target_identity: None,
             mode: FlashMode::LinuxRaw,
             verify: true,
             custom_label: None,
@@ -387,7 +392,7 @@ mod tests {
 
     #[test]
     fn run_worker_cli_handles_valid_and_invalid_json() {
-        assert_eq!(run_worker_cli("{not valid json"), 1);
+        assert_eq!(run_worker("{not valid json", &AtomicBool::new(false)), 1);
 
         let dir = tempdir().expect("tempdir");
         let src_path = dir.path().join("worker-src.img");
@@ -397,12 +402,13 @@ mod tests {
         let job = FlashJob {
             image_path: src_path,
             target_drive: dst_path.clone(),
+            target_identity: None,
             mode: FlashMode::LinuxRaw,
             verify: true,
             custom_label: None,
         };
         let json = serde_json::to_string(&job).expect("serialize job");
-        assert_eq!(run_worker_cli(&json), 0);
+        assert_eq!(run_worker(&json, &AtomicBool::new(false)), 0);
         assert_eq!(fs::read(&dst_path).expect("read dst").len(), 8192);
     }
 }

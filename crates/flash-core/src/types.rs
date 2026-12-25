@@ -95,6 +95,11 @@ impl DriveInfo {
     }
 
     #[must_use]
+    pub fn identity(&self) -> DriveIdentity {
+        DriveIdentity { model: self.model.clone(), serial: self.serial.clone(), size_bytes: self.size_bytes }
+    }
+
+    #[must_use]
     pub fn is_mounted(&self) -> bool {
         self.partitions
             .iter()
@@ -102,10 +107,20 @@ impl DriveInfo {
     }
 }
 
+/// What tells one physical drive from another that later takes the same `/dev/sdX` name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveIdentity {
+    pub model: String,
+    pub serial: Option<String>,
+    pub size_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlashJob {
     pub image_path: PathBuf,
     pub target_drive: PathBuf,
+    /// The drive the user confirmed; `None` only for a plain file target.
+    pub target_identity: Option<DriveIdentity>,
     pub mode: FlashMode,
     pub verify: bool,
     pub custom_label: Option<String>,
