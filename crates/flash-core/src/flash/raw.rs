@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -15,6 +15,8 @@ const STREAM_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Minimum interval between progress notifications during streaming.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+
+const SYNC_INTERVAL_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(super) fn execute_linux_raw(
     job: &FlashJob,
@@ -51,7 +53,7 @@ pub(super) fn execute_linux_raw(
 
     check_cancelled(cancel)?;
     let started = Instant::now();
-    let (written, source_sha) = stream_image_to_target(
+    let (mut target, written, source_sha) = stream_image_to_target(
         &job.image_path,
         &job.target_drive,
         drive.is_some(),
@@ -60,20 +62,23 @@ pub(super) fn execute_linux_raw(
         on_event,
     )?;
 
-    if let Some(d) = drive {
-        post_raw_sync_device(&d.path);
-    }
-
-    if job.verify {
+    let verified = if job.verify {
         verify_raw_target(
-            &job.target_drive,
+            &mut target,
             drive.is_some(),
             written,
             &source_sha,
             cancel,
             on_event,
-        )?;
+        )
+    } else {
+        Ok(())
+    };
+    drop(target);
+    if let Some(d) = drive {
+        post_raw_sync_device(&d.path);
     }
+    verified?;
 
     let mut completed = FlashEvent::status(
         FlashPhase::Completed,
@@ -92,7 +97,7 @@ pub(super) fn execute_linux_raw(
             "Запис успішно завершено"
         },
     );
-    completed.sha256 = Some(source_sha);
+    completed.sha256 = job.verify.then_some(source_sha);
     on_event(completed.clone());
     Ok(completed)
 }
@@ -104,7 +109,7 @@ fn stream_image_to_target(
     total: u64,
     cancel: &AtomicBool,
     on_event: &mut impl FnMut(FlashEvent),
-) -> Result<(u64, String), String> {
+) -> Result<(File, u64, String), String> {
     let mut source = File::open(image_path)
         .map_err(|e| format!("Failed to open image '{}': {e}", image_path.display()))?;
     let mut target = open_raw_target(target_path, is_block_device)?;
@@ -112,6 +117,7 @@ fn stream_image_to_target(
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
     let mut written = 0u64;
+    let mut unsynced = 0u64;
     let started = Instant::now();
     let mut last_emit = Instant::now()
         .checked_sub(PROGRESS_INTERVAL)
@@ -138,6 +144,13 @@ fn stream_image_to_target(
             .write_all(&buf[..write_len])
             .map_err(|e| format!("Failed writing to '{}': {e}", target_path.display()))?;
         written = written.saturating_add(n as u64);
+        unsynced += write_len as u64;
+        if is_block_device && unsynced >= SYNC_INTERVAL_BYTES {
+            target
+                .sync_data()
+                .map_err(|e| format!("Failed syncing '{}': {e}", target_path.display()))?;
+            unsynced = 0;
+        }
 
         if written == total || last_emit.elapsed() >= PROGRESS_INTERVAL {
             let speed = compute_speed(written, started.elapsed());
@@ -180,11 +193,11 @@ fn stream_image_to_target(
         .map_err(|e| format!("Failed syncing target: {e}"))?;
     drop_target_page_cache(&target, is_block_device);
 
-    Ok((written, hex(hasher.finalize())))
+    Ok((target, written, hex(hasher.finalize())))
 }
 
 fn verify_raw_target(
-    target_path: &Path,
+    target: &mut File,
     is_block_device: bool,
     expected_len: u64,
     expected_sha: &str,
@@ -202,9 +215,9 @@ fn verify_raw_target(
         "Перевірка записаних даних (SHA-256)...",
     ));
 
-    let mut file = File::open(target_path)
-        .map_err(|e| format!("Failed to reopen '{}' for verification: {e}", target_path.display()))?;
-    drop_target_page_cache(&file, is_block_device);
+    target
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to rewind target for verification: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
     let mut verified = 0u64;
@@ -221,7 +234,7 @@ fn verify_raw_target(
         } else {
             remaining
         };
-        let n = file
+        let n = target
             .read(&mut buf[..read_req])
             .map_err(|e| format!("Failed reading back target for verification: {e}"))?;
         if n == 0 {

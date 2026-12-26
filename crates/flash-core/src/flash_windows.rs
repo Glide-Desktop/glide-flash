@@ -5,12 +5,10 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use crate::flash::{check_cancelled, compute_fraction, sanitize_volume_label};
-use crate::inspect::compute_sha256;
+use crate::flash::{check_cancelled, check_split_layout_fits, sanitize_volume_label};
 use crate::types::{DriveInfo, FlashEvent, FlashJob, FlashPhase, ImageInfo};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
 
 pub(crate) fn dismount_drive_windows(drive: &DriveInfo) -> Result<(), String> {
     let disk_num = parse_disk_number(&drive.path)?;
@@ -30,17 +28,10 @@ pub(crate) fn flash_windows_uefi_windows(
     let total = image.size_bytes;
     let disk_num = parse_disk_number(&drive.path)?;
 
-    let dual_partition = if has_large_wim {
-        if drive.size_bytes < EIGHT_GIB {
-            return Err(
-                "Drive must be at least 8 GiB for Windows ISOs containing install.wim larger than 4 GiB"
-                    .to_string(),
-            );
-        }
-        true
-    } else {
-        false
-    };
+    let dual_partition = has_large_wim;
+    if dual_partition {
+        check_split_layout_fits(total, drive.size_bytes)?;
+    }
 
     on_event(FlashEvent::status(
         FlashPhase::Preparing,
@@ -107,13 +98,7 @@ pub(crate) fn flash_windows_uefi_windows(
         "Синхронізація файлових систем...",
     ));
 
-    let sha256 = if job.verify {
-        Some(hash_source_windows(&job.image_path, cancel, on_event)?)
-    } else {
-        None
-    };
-
-    let mut completed = FlashEvent::status(
+    let completed = FlashEvent::status(
         FlashPhase::Completed,
         Some(1.0),
         total,
@@ -122,27 +107,8 @@ pub(crate) fn flash_windows_uefi_windows(
         "Windows UEFI bootable USB created successfully",
         "Завантажувальний USB Windows UEFI успішно створено",
     );
-    completed.sha256 = sha256;
     on_event(completed.clone());
     Ok(completed)
-}
-
-fn hash_source_windows(
-    image_path: &Path,
-    cancel: &AtomicBool,
-    on_event: &mut impl FnMut(FlashEvent),
-) -> Result<String, String> {
-    compute_sha256(image_path, cancel, |done, tot| {
-        on_event(FlashEvent::status(
-            FlashPhase::Verifying,
-            Some(compute_fraction(done, tot)),
-            done,
-            tot,
-            0,
-            "Computing source image SHA-256...",
-            "Обчислення контрольної суми SHA-256 образу...",
-        ));
-    })
 }
 
 fn build_windows_diskpart_script(

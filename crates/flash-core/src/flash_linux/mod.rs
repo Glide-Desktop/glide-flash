@@ -163,7 +163,7 @@ pub(crate) fn unmount_drive_linux(drive: &DriveInfo) -> Result<(), String> {
     let mut mounted_parts: Vec<PathBuf> = drive
         .partitions
         .iter()
-        .filter(|p| p.mountpoint.as_deref().is_some_and(|m| !m.is_empty()))
+        .filter(|p| p.mountpoint.as_deref().is_some_and(|m| !m.is_empty()) && p.path.exists())
         .map(|p| p.path.clone())
         .collect();
 
@@ -195,6 +195,7 @@ pub(crate) fn unmount_drive_linux(drive: &DriveInfo) -> Result<(), String> {
         }
 
         let umount_out = Command::new("umount")
+            .env("LC_ALL", "C")
             .arg(&part)
             .output()
             .map_err(|e| format!("Failed to invoke umount for '{}': {e}", part.display()))?;
@@ -243,6 +244,19 @@ fn command_available(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mounted_partition_that_repartitioning_removed_does_not_fail_the_next_unmount() {
+        let removed = "/dev/glide-flash-removed-partition2";
+        let drive: DriveInfo = serde_json::from_value(serde_json::json!({
+            "id": "", "path": "/dev/glide-flash-removed-partition", "model": "", "vendor": "", "serial": null,
+            "size_bytes": 0, "transport": "", "removable": true, "read_only": false, "is_system": false, "partitions": [{
+                "name": "", "path": removed, "size_bytes": 0, "fstype": null, "label": null, "mountpoint": "/mnt",
+            }],
+        }))
+        .expect("a drive");
+        assert_eq!(unmount_drive_linux(&drive), Ok(()));
+    }
 
     #[test]
     fn cancelling_ends_a_worker_that_waits_on_its_stdin() {

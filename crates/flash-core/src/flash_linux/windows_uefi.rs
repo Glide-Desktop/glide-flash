@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -7,13 +7,12 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 
-use super::extract::{Extractor, extract_full_iso, extract_windows_boot_files, find_extractor};
-use super::{command_available, reread_partitions_linux, unmount_drive_linux};
-use crate::flash::{check_cancelled, sanitize_volume_label};
-use crate::inspect::compute_sha256;
+use super::extract::{
+    Extractor, checksum_written_files, extract_full_iso, extract_windows_boot_files, find_extractor,
+};
+use super::{command_available, drop_page_cache_linux, reread_partitions_linux, unmount_drive_linux};
+use crate::flash::{check_cancelled, check_split_layout_fits, sanitize_volume_label};
 use crate::types::{DriveInfo, FlashEvent, FlashJob, FlashPhase, ImageInfo};
-
-const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
 
 struct MountGuard {
     mounts: Vec<PathBuf>,
@@ -28,12 +27,25 @@ impl MountGuard {
         }
     }
 
-    fn mount(&mut self, device: &Path, dir: PathBuf) -> Result<(), String> {
+    // Under /run only root can create entries, so nobody can plant a symlink here first.
+    fn under_run() -> Result<(Self, PathBuf), String> {
+        let base = PathBuf::from(format!("/run/glide-flash-{}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .map_err(|e| format!("Failed creating mount directory '{}': {e}", base.display()))?;
+        let mut guard = Self::new();
+        guard.dirs.push(base.clone());
+        Ok((guard, base))
+    }
+
+    fn mount(&mut self, device: &Path, dir: PathBuf, read_only: bool) -> Result<(), String> {
         fs::create_dir(&dir)
             .map_err(|e| format!("Failed creating mount directory '{}': {e}", dir.display()))?;
         self.dirs.push(dir.clone());
 
         let out = Command::new("mount")
+            .args(read_only.then_some("--read-only"))
             .arg(device)
             .arg(&dir)
             .output()
@@ -112,8 +124,14 @@ pub(crate) fn flash_windows_uefi_linux(
         "Підготовка структури завантажувального USB Windows UEFI...",
     ));
 
-    let dual_partition = resolve_dual_partition(has_large_wim, drive.size_bytes)?;
+    let dual_partition = has_large_wim;
+    if dual_partition {
+        check_split_layout_fits(total, drive.size_bytes)?;
+    }
     let extractor = find_extractor()?;
+    if job.verify && extractor == Extractor::BsdTar {
+        return Err("Verification after writing needs '7z'; install 7zip or turn verification off".to_string());
+    }
     ensure_windows_tools(dual_partition)?;
 
     on_event(FlashEvent::status(
@@ -137,52 +155,40 @@ pub(crate) fn flash_windows_uefi_linux(
         on_event,
     )?;
 
-    mount_and_extract_windows_usb(
+    let written = mount_and_extract_windows_usb(
         extractor,
         &job.image_path,
         &part1,
         part2.as_deref(),
         total,
+        job.verify,
         cancel,
         on_event,
     )?;
+    if job.verify {
+        unmount_drive_linux(drive)?;
+        verify_windows_usb(&written, total, cancel, on_event)?;
+    }
 
-    let sha256 = if job.verify {
-        Some(hash_source_for_windows_uefi(
-            &job.image_path,
-            total,
-            cancel,
-            on_event,
-        )?)
-    } else {
-        None
-    };
-
-    let mut completed = FlashEvent::status(
+    let completed = FlashEvent::status(
         FlashPhase::Completed,
         Some(1.0),
         total,
         total,
         0,
-        "Windows UEFI bootable USB created successfully",
-        "Завантажувальний USB Windows UEFI успішно створено",
+        if job.verify {
+            "Windows UEFI bootable USB created and verified successfully"
+        } else {
+            "Windows UEFI bootable USB created successfully"
+        },
+        if job.verify {
+            "Завантажувальний USB Windows UEFI успішно створено та перевірено"
+        } else {
+            "Завантажувальний USB Windows UEFI успішно створено"
+        },
     );
-    completed.sha256 = sha256;
     on_event(completed.clone());
     Ok(completed)
-}
-
-fn resolve_dual_partition(has_large_wim: bool, disk_size: u64) -> Result<bool, String> {
-    if !has_large_wim {
-        return Ok(false);
-    }
-    if disk_size < EIGHT_GIB {
-        return Err(
-            "Drive must be at least 8 GiB for Windows ISOs containing install.wim larger than 4 GiB"
-                .to_string(),
-        );
-    }
-    Ok(true)
 }
 
 fn ensure_windows_tools(dual_partition: bool) -> Result<(), String> {
@@ -263,32 +269,27 @@ fn partition_and_format_windows_usb(
     Ok((part1, part2))
 }
 
-fn mount_and_extract_windows_usb(
+#[allow(clippy::too_many_arguments)]
+fn mount_and_extract_windows_usb<'a>(
     extractor: Extractor,
     image_path: &Path,
-    part1: &Path,
-    part2: Option<&Path>,
+    part1: &'a Path,
+    part2: Option<&'a Path>,
     total: u64,
+    checksum: bool,
     cancel: &AtomicBool,
     on_event: &mut impl FnMut(FlashEvent),
-) -> Result<(), String> {
-    // Under /run only root can create entries, so nobody can plant a symlink here first.
-    let base_tmp = PathBuf::from(format!("/run/glide-flash-{}", std::process::id()));
+) -> Result<Vec<(&'a Path, Option<String>)>, String> {
+    let (mut guard, base_tmp) = MountGuard::under_run()?;
     let boot_mnt = base_tmp.join("boot");
     let data_mnt = base_tmp.join("data");
 
-    let mut guard = MountGuard::new();
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&base_tmp)
-        .map_err(|e| format!("Failed creating mount directory '{}': {e}", base_tmp.display()))?;
-    guard.dirs.push(base_tmp);
-    guard.mount(part1, boot_mnt.clone())?;
+    guard.mount(part1, boot_mnt.clone(), false)?;
     if let Some(p2) = part2 {
-        guard.mount(p2, data_mnt.clone())?;
+        guard.mount(p2, data_mnt.clone(), false)?;
     }
 
-    if part2.is_some() {
+    let written = if let Some(part2) = part2 {
         on_event(FlashEvent::status(
             FlashPhase::Writing,
             Some(0.05),
@@ -298,7 +299,7 @@ fn mount_and_extract_windows_usb(
             "Extracting UEFI boot files to FAT32 partition...",
             "Розпакування завантажувальних файлів UEFI на розділ FAT32...",
         ));
-        extract_windows_boot_files(extractor, image_path, &boot_mnt, cancel)?;
+        let boot = extract_windows_boot_files(extractor, image_path, &boot_mnt, checksum, cancel)?;
         check_cancelled(cancel)?;
 
         on_event(FlashEvent::status(
@@ -310,9 +311,10 @@ fn mount_and_extract_windows_usb(
             "Extracting Windows installer files to NTFS partition...",
             "Розпакування файлів інсталятора Windows на розділ NTFS...",
         ));
-        extract_full_iso(
-            extractor, image_path, &data_mnt, total, 0.15, 0.95, cancel, on_event,
+        let data = extract_full_iso(
+            extractor, image_path, &data_mnt, total, 0.15, 0.95, checksum, cancel, on_event,
         )?;
+        vec![(part1, boot), (part2, data)]
     } else {
         on_event(FlashEvent::status(
             FlashPhase::Writing,
@@ -323,10 +325,11 @@ fn mount_and_extract_windows_usb(
             "Extracting Windows installer files to FAT32 partition...",
             "Розпакування файлів інсталятора Windows на розділ FAT32...",
         ));
-        extract_full_iso(
-            extractor, image_path, &boot_mnt, total, 0.05, 0.95, cancel, on_event,
+        let data = extract_full_iso(
+            extractor, image_path, &boot_mnt, total, 0.05, 0.95, checksum, cancel, on_event,
         )?;
-    }
+        vec![(part1, data)]
+    };
 
     on_event(FlashEvent::status(
         FlashPhase::Syncing,
@@ -339,36 +342,51 @@ fn mount_and_extract_windows_usb(
     ));
 
     let _ = Command::new("sync").output();
-    guard.unmount_all()
+    guard.unmount_all()?;
+    Ok(written)
 }
 
-fn hash_source_for_windows_uefi(
-    image_path: &Path,
+fn verify_windows_usb(
+    written: &[(&Path, Option<String>)],
     total: u64,
     cancel: &AtomicBool,
     on_event: &mut impl FnMut(FlashEvent),
-) -> Result<String, String> {
-    on_event(FlashEvent::status(
-        FlashPhase::Verifying,
-        Some(0.0),
-        0,
-        total,
-        0,
-        "Computing source image SHA-256...",
-        "Обчислення контрольної суми SHA-256 образу...",
-    ));
-    compute_sha256(image_path, cancel, |done, tot| {
-        let frac = crate::flash::compute_fraction(done, tot);
+) -> Result<(), String> {
+    let mut report = |fraction: f32| {
         on_event(FlashEvent::status(
             FlashPhase::Verifying,
-            Some(frac),
-            done,
-            tot,
+            Some(fraction),
+            (total as f64 * f64::from(fraction)) as u64,
+            total,
             0,
-            "Computing source image SHA-256...",
-            "Обчислення контрольної суми SHA-256 образу...",
+            "Reading back the installer files...",
+            "Зчитування файлів інсталятора з носія...",
         ));
-    })
+    };
+    report(0.0);
+
+    let (mut guard, base) = MountGuard::under_run()?;
+    for (index, (part, expected)) in written.iter().enumerate() {
+        check_cancelled(cancel)?;
+        if let Ok(device) = File::open(part) {
+            drop_page_cache_linux(&device, true);
+        }
+        let dir = base.join(format!("verify{index}"));
+        guard.mount(part, dir.clone(), true)?;
+        let (start, span) = match (written.len(), index) {
+            (1, _) => (0.0, 1.0),
+            (_, 0) => (0.0, 0.1),
+            _ => (0.1, 0.9),
+        };
+        let actual = checksum_written_files(&dir, cancel, |pct| report(start + span * pct as f32 / 100.0))?;
+        if actual.is_none() || actual != *expected {
+            return Err(format!(
+                "Verification failed: the files on '{}' differ from the image",
+                part.display()
+            ));
+        }
+    }
+    guard.unmount_all()
 }
 
 fn ensure_command_exists(cmd: &str) -> Result<(), String> {

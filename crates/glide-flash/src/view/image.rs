@@ -1,7 +1,7 @@
 use flash_core::{DetectedImageKind, FlashMode, ImageInfo, format_bytes};
 use glide_sdk::theme::{SP1, SP2, SP3, TextStyle};
 use glide_sdk::widget::{self as ui, Severity, Size, Tone, Wrapping};
-use iced::widget::{Space, column, container, row};
+use iced::widget::{Row, Space, column, container, row};
 use iced::{Alignment, Element, Fill, Length, Padding};
 
 use super::{box_style, icon_well, step_badge};
@@ -239,7 +239,10 @@ fn write_options<'a>(app: &'a App, image: &ImageInfo) -> Element<'a, Message> {
     .align_y(Alignment::Center)
     .width(Fill);
 
-    let mut options_row = row![verify_block].spacing(SP3).align_y(Alignment::Center);
+    let mut options_row = Row::new().spacing(SP3).align_y(Alignment::Center);
+    if effective != FlashMode::WindowsUefi || cfg!(target_os = "linux") {
+        options_row = options_row.push(verify_block);
+    }
     if effective == FlashMode::WindowsUefi {
         let label_input = container(
             column![

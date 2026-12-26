@@ -70,7 +70,7 @@ pub fn inspect_image(path: &Path) -> Result<ImageInfo, String> {
 
     let is_iso_candidate = is_iso9660 || is_udf || ext == "iso";
     let win_scan = if is_iso_candidate {
-        scan_windows_markers(path, size_bytes)
+        scan_windows_markers(path, size_bytes, is_udf)
     } else {
         WindowsScanResult::default()
     };
@@ -223,10 +223,13 @@ fn extract_volume_label(slice: &[u8]) -> Option<String> {
     }
 }
 
-fn scan_windows_markers(path: &Path, size_bytes: u64) -> WindowsScanResult {
-    if let Some(entries) = list_archive_entries(path) {
+fn scan_windows_markers(path: &Path, size_bytes: u64, is_udf: bool) -> WindowsScanResult {
+    if let Some(entries) = list_with_7z(path).filter(|entries| !entries.is_empty()) {
+        return analyze_archive_entries(&entries);
+    }
+    if let Some(entries) = list_with_bsdtar(path).filter(|entries| !entries.is_empty()) {
         let res = analyze_archive_entries(&entries);
-        if res.is_windows {
+        if res.is_windows || !is_udf {
             return res;
         }
     }
@@ -287,6 +290,7 @@ fn scan_binary_fallback(path: &Path, size_bytes: u64) -> WindowsScanResult {
 
     let mut has_install_esd = false;
     let mut has_bootmgr_efi = false;
+    let mut has_boot_wim = false;
 
     while scanned < limit {
         let to_read = usize::try_from((limit - scanned).min(chunk.len() as u64)).unwrap_or(0);
@@ -320,6 +324,9 @@ fn scan_binary_fallback(path: &Path, size_bytes: u64) -> WindowsScanResult {
         if contains_marker(&window, b"bootmgr.efi") {
             has_bootmgr_efi = true;
         }
+        if contains_marker(&window, b"boot.wim") {
+            has_boot_wim = true;
+        }
 
         if result.has_install_wim || (has_install_esd && has_bootmgr_efi) {
             break;
@@ -330,7 +337,7 @@ fn scan_binary_fallback(path: &Path, size_bytes: u64) -> WindowsScanResult {
         overlap.extend_from_slice(&window[window.len() - keep..]);
     }
 
-    result.is_windows = result.has_install_wim || has_install_esd || has_bootmgr_efi;
+    result.is_windows = result.has_install_wim || has_install_esd || (has_bootmgr_efi && has_boot_wim);
     result
 }
 

@@ -11,6 +11,11 @@ fn harness() -> glide_sdk::Harness<App> {
     glide_sdk::Harness::<App>::new(crate::APP_ID, glide_sdk::Look::default(), iced::Size::new(1040.0, 660.0))
 }
 
+fn inspected(h: &mut glide_sdk::Harness<App>, image: ImageInfo) {
+    let request = h.app().image_request;
+    h.message(Message::ImageInspected(request, Ok(image)));
+}
+
 fn sample_usb(id: &str, size_gib: u64, read_only: bool, is_system: bool) -> DriveInfo {
     DriveInfo {
         id: id.to_string(),
@@ -57,7 +62,7 @@ fn sample_windows_image() -> ImageInfo {
 #[test]
 fn inspecting_image_and_switching_modes_updates_effective_mode_and_label() {
     let mut h = harness();
-    h.message(Message::ImageInspected(Ok(sample_windows_image())));
+    inspected(&mut h, sample_windows_image());
     assert_eq!(h.app().effective_mode(), FlashMode::WindowsUefi);
     assert_eq!(h.app().custom_label, "CCCOMA_X64FRE");
 
@@ -65,14 +70,14 @@ fn inspecting_image_and_switching_modes_updates_effective_mode_and_label() {
     assert_eq!(h.app().effective_mode(), FlashMode::LinuxRaw);
 
     h.message(Message::SetMode(FlashMode::Auto));
-    h.message(Message::ImageInspected(Ok(sample_linux_image())));
+    inspected(&mut h, sample_linux_image());
     assert_eq!(h.app().effective_mode(), FlashMode::LinuxRaw);
 }
 
 #[test]
 fn drive_validation_blocks_system_readonly_and_undersized_drives() {
     let mut h = harness();
-    h.message(Message::ImageInspected(Ok(sample_windows_image())));
+    inspected(&mut h, sample_windows_image());
     h.message(Message::DrivesLoaded(Ok(vec![
         sample_usb("sda", 512, false, true),
         sample_usb("sdb", 4, false, false),
@@ -106,7 +111,7 @@ fn drive_validation_blocks_system_readonly_and_undersized_drives() {
 #[test]
 fn request_flash_opens_confirmation_dialog_and_dismissal_stays_idle() {
     let mut h = harness();
-    h.message(Message::ImageInspected(Ok(sample_linux_image())));
+    inspected(&mut h, sample_linux_image());
     h.message(Message::DrivesLoaded(Ok(vec![sample_usb("sdb", 16, false, false)])));
     assert_eq!(h.app().selected_drive.as_deref(), Some("sdb"), "single eligible drive auto-selects");
 
@@ -234,7 +239,7 @@ fn view_and_menus_render_across_all_states_and_quit_exits_when_idle() {
     let _ = h.view();
 
     // Image + drives ready state in wide 2-column layout
-    h.message(Message::ImageInspected(Ok(sample_windows_image())));
+    inspected(&mut h, sample_windows_image());
     h.message(Message::DrivesLoaded(Ok(vec![
         sample_usb("sda", 512, false, true),
         sample_usb("sdb", 32, false, false),
@@ -255,4 +260,29 @@ fn view_and_menus_render_across_all_states_and_quit_exits_when_idle() {
     assert!(!h.exiting());
     h.message(Message::Quit);
     assert!(h.exiting());
+}
+
+#[test]
+fn late_results_of_a_cancelled_hash_or_an_older_image_are_ignored() {
+    let mut h = harness();
+    let _ = h.app_mut().spawn_inspect_image(PathBuf::from("/tmp/Win11_24H2.iso"));
+    let older = h.app().image_request;
+    let _ = h.app_mut().spawn_inspect_image(PathBuf::from("/tmp/archlinux.iso"));
+    inspected(&mut h, sample_linux_image());
+    h.message(Message::ImageInspected(older, Ok(sample_windows_image())));
+    assert_eq!(h.app().image, Some(sample_linux_image()));
+
+    let cancelled = h.app().sha256_request;
+    h.app_mut().cancel_sha256_task();
+    h.app_mut().sha256_busy = true;
+    h.message(Message::Sha256Progress(cancelled, 1, 2));
+    h.message(Message::Sha256Finished(cancelled, Ok("old".to_string())));
+    assert!(h.app().sha256_busy);
+    assert_eq!(h.app().sha256_progress, None);
+    assert_eq!(h.app().sha256, None);
+
+    let current = h.app().sha256_request;
+    h.message(Message::Sha256Finished(current, Ok("new".to_string())));
+    assert!(!h.app().sha256_busy);
+    assert_eq!(h.app().sha256.as_deref(), Some("new"));
 }

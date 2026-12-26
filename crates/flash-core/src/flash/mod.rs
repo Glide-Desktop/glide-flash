@@ -10,7 +10,7 @@ use self::raw::execute_linux_raw;
 use crate::drives::validate_job_target;
 use crate::inspect::inspect_image;
 use crate::types::{
-    DetectedImageKind, DriveInfo, FlashEvent, FlashJob, FlashMode, FlashPhase, ImageInfo,
+    DetectedImageKind, DriveInfo, FlashEvent, FlashJob, FlashMode, FlashPhase, ImageInfo, format_bytes,
 };
 
 /// Sector alignment size (4 KiB) used for Windows raw `PhysicalDrive` I/O.
@@ -268,6 +268,21 @@ pub(crate) fn compute_fraction(done: u64, total: u64) -> f32 {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn check_split_layout_fits(image_bytes: u64, disk_bytes: u64) -> Result<(), String> {
+    const BOOT_PARTITION_BYTES: u64 = 1024 * 1024 * 1024;
+    const FILESYSTEM_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+    let required = image_bytes.saturating_add(BOOT_PARTITION_BYTES + FILESYSTEM_RESERVE_BYTES);
+    if disk_bytes < required {
+        return Err(format!(
+            "Drive must be at least {} for this Windows image, it has {}",
+            format_bytes(required),
+            format_bytes(disk_bytes)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn sanitize_volume_label(raw: Option<&str>, max_len: usize, uppercase: bool) -> String {
     let source = raw.unwrap_or("WINDOWS_USB").trim();
     let cleaned: String = source
@@ -290,6 +305,13 @@ pub(crate) fn sanitize_volume_label(raw: Option<&str>, max_len: usize, uppercase
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retail_8_gb_drive_fits_a_large_windows_image() {
+        let retail_8_gb = 7_800_000_000;
+        assert!(check_split_layout_fits(5_500_000_000, retail_8_gb).is_ok());
+        assert!(check_split_layout_fits(7_000_000_000, retail_8_gb).is_err());
+    }
 
     #[test]
     fn a_closed_stdin_cancels_the_worker() {

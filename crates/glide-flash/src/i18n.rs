@@ -50,7 +50,7 @@ glide_sdk::catalogue! {
     // Options
     VerifyAfterWrite => "Verify after write", "Перевіряти після запису";
     VerifyHintRaw => "Reads back written blocks and compares SHA-256 with the image.", "Зчитує записані блоки та звіряє SHA-256 з образом.";
-    VerifyHintWindows => "Verifies extracted installer files and metadata after writing.", "Перевіряє розпаковані файли інсталятора після запису.";
+    VerifyHintWindows => "Reads back the installer files and compares them with the image.", "Зчитує файли інсталятора з носія та звіряє їх з образом.";
     VolumeLabel => "Volume label", "Мітка тому";
     VolumeLabelPlaceholder => "WINDOWS_USB", "WINDOWS_USB" as written;
     Sha256Label => "SHA-256", "SHA-256";

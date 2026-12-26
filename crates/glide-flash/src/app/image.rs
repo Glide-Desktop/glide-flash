@@ -32,13 +32,15 @@ impl App {
         self.image_error = None;
         self.sha256 = None;
         self.manual_path = path.display().to_string();
+        self.image_request += 1;
+        let request = self.image_request;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || flash_core::inspect_image(&path))
                     .await
                     .unwrap_or_else(|err| Err(err.to_string()))
             },
-            Message::ImageInspected,
+            move |result| Message::ImageInspected(request, result),
         )
     }
 
@@ -93,6 +95,7 @@ impl App {
             return Task::none();
         };
         self.cancel_sha256_task();
+        let request = self.sha256_request;
         let cancel = Arc::new(AtomicBool::new(false));
         self.sha256_cancel = Some(Arc::clone(&cancel));
         self.sha256_busy = true;
@@ -106,10 +109,10 @@ impl App {
             let result = flash_core::compute_sha256(&path, &cancel, |done, size| {
                 if done.saturating_sub(last_sent) >= step || done >= size {
                     last_sent = done;
-                    let _ = tx.unbounded_send(Message::Sha256Progress(done, size));
+                    let _ = tx.unbounded_send(Message::Sha256Progress(request, done, size));
                 }
             });
-            let _ = tx.unbounded_send(Message::Sha256Finished(result));
+            let _ = tx.unbounded_send(Message::Sha256Finished(request, result));
         });
         Task::run(rx, std::convert::identity)
     }
@@ -118,18 +121,18 @@ impl App {
         if let Some(flag) = self.sha256_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        self.sha256_request += 1;
         self.sha256_busy = false;
         self.sha256_progress = None;
     }
 
     pub(super) fn sha256_finished(&mut self, result: Result<String, String>, shell: &mut Shell<Message>) {
-        let was_cancelled = self.sha256_cancel.take().is_some_and(|flag| flag.load(Ordering::Relaxed));
+        self.sha256_cancel = None;
         self.sha256_busy = false;
         self.sha256_progress = None;
         match result {
             Ok(hash) => self.sha256 = Some(hash),
-            Err(err) if !was_cancelled => shell.toast(format!("{}: {err}", self.t(Key::HashFailed))),
-            Err(_) => {}
+            Err(err) => shell.toast(format!("{}: {err}", self.t(Key::HashFailed))),
         }
     }
 }

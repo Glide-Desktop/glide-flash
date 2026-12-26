@@ -102,6 +102,32 @@ mod tests {
     }
 
     #[test]
+    fn a_boot_loader_name_alone_does_not_make_an_iso_a_windows_installer() {
+        let dir = tempdir().expect("tempdir");
+        let iso_path = dir.path().join("rescue.iso");
+        create_synthetic_iso(&iso_path, "RESCUE", true, b"\0chainloader /bootmgr.efi\0");
+        let info = inspect_image(&iso_path).expect("inspect rescue iso");
+        assert_eq!(info.kind, DetectedImageKind::LinuxHybridIso);
+
+        let source = dir.path().join("grub.cfg");
+        fs::write(&source, "bootmgr.efi boot.wim sources/install.wim").expect("write config");
+        let listed = dir.path().join("listed.iso");
+        let Ok(made) = std::process::Command::new("bsdtar")
+            .args(["--format=iso9660", "-cf"])
+            .arg(&listed)
+            .arg("-C")
+            .arg(dir.path())
+            .arg("grub.cfg")
+            .status()
+        else {
+            return;
+        };
+        assert!(made.success());
+        let info = inspect_image(&listed).expect("inspect listed iso");
+        assert_eq!(info.kind, DetectedImageKind::UnknownIso);
+    }
+
+    #[test]
     fn inspect_detects_unknown_iso_without_mbr_or_windows_markers() {
         let dir = tempdir().expect("tempdir");
         let iso_path = dir.path().join("data_archive.iso");
@@ -201,6 +227,23 @@ mod tests {
         assert_eq!(&written[..payload.len()], &payload[..]);
         let written_sha = crate::inspect::hex(Sha256::digest(&written[..payload.len()]));
         assert_eq!(written_sha, expected_sha);
+    }
+
+    #[test]
+    fn a_write_without_verification_reports_no_verified_hash() {
+        let dir = tempdir().expect("tempdir");
+        let src_path = dir.path().join("os-image.img");
+        fs::write(&src_path, vec![3u8; 4096]).expect("write source image");
+        let job = FlashJob {
+            image_path: src_path,
+            target_drive: dir.path().join("target-usb.img"),
+            target_identity: None,
+            mode: FlashMode::LinuxRaw,
+            verify: false,
+            custom_label: None,
+        };
+        let done = execute_flash(&job, &AtomicBool::new(false), |_| {}).expect("raw flash");
+        assert_eq!(done.sha256, None);
     }
 
     #[test]

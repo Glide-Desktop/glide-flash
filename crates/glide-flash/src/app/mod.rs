@@ -29,15 +29,15 @@ pub enum Message {
     ManualPathChanged(String),
     LoadManualPath,
     LoadImagePath(PathBuf),
-    ImageInspected(Result<ImageInfo, String>),
+    ImageInspected(u64, Result<ImageInfo, String>),
     ClearImage,
     SetMode(FlashMode),
     ToggleVerify(bool),
     CustomLabelChanged(String),
     ComputeSha256,
     CancelSha256,
-    Sha256Progress(u64, u64),
-    Sha256Finished(Result<String, String>),
+    Sha256Progress(u64, u64, u64),
+    Sha256Finished(u64, Result<String, String>),
     CopySha256(String),
     RefreshDrives,
     DrivesLoaded(Result<Vec<DriveInfo>, String>),
@@ -61,6 +61,7 @@ pub struct App {
 
     pub image: Option<ImageInfo>,
     pub image_loading: bool,
+    pub image_request: u64,
     pub image_error: Option<String>,
     pub manual_path_open: bool,
     pub manual_path: String,
@@ -71,6 +72,7 @@ pub struct App {
 
     pub sha256: Option<String>,
     pub sha256_busy: bool,
+    pub sha256_request: u64,
     pub sha256_progress: Option<(u64, u64)>,
     pub sha256_cancel: Option<Arc<AtomicBool>>,
 
@@ -94,6 +96,7 @@ impl App {
 
             image: None,
             image_loading: false,
+            image_request: 0,
             image_error: None,
             manual_path_open: false,
             manual_path: String::new(),
@@ -104,6 +107,7 @@ impl App {
 
             sha256: None,
             sha256_busy: false,
+            sha256_request: 0,
             sha256_progress: None,
             sha256_cancel: None,
 
@@ -163,20 +167,19 @@ impl App {
             Message::ManualPathChanged(value) => self.manual_path = value,
             Message::LoadManualPath => return self.load_manual_path(),
             Message::LoadImagePath(path) => return self.load_image(path),
-            Message::ImageInspected(Ok(info)) => self.image_inspected(info),
-            Message::ImageInspected(Err(err)) => {
+            Message::ImageInspected(request, _) if request != self.image_request => {}
+            Message::ImageInspected(_, Ok(info)) => self.image_inspected(info),
+            Message::ImageInspected(_, Err(err)) => {
                 self.image_loading = false;
                 self.image_error = Some(format!("{}: {err}", self.t(Key::ImageLoadFailed)));
             }
             Message::ClearImage => self.clear_image(),
             Message::ComputeSha256 => return self.compute_sha256(),
             Message::CancelSha256 => self.cancel_sha256_task(),
-            Message::Sha256Progress(done, total) => {
-                if self.sha256_busy {
-                    self.sha256_progress = Some((done, total));
-                }
-            }
-            Message::Sha256Finished(result) => self.sha256_finished(result, shell),
+            Message::Sha256Progress(request, ..) | Message::Sha256Finished(request, _)
+                if request != self.sha256_request => {}
+            Message::Sha256Progress(_, done, total) => self.sha256_progress = Some((done, total)),
+            Message::Sha256Finished(_, result) => self.sha256_finished(result, shell),
             Message::CopySha256(hash) => {
                 shell.toast(self.t(Key::HashCopied));
                 return clipboard::write(hash);
